@@ -3,7 +3,12 @@ import {type IReactionDisposer, makeObservable, observable, reaction} from "mobx
 import {observer} from "mobx-react";
 import {type Subscription} from "rxjs";
 
-import {type SourceDetection, SourceDetectionService, TileService} from "services";
+// NOTE: The ONNX-based SourceDetectionService is intentionally left wired
+// out for now (its source file is untouched) in favour of the lighter
+// downsample + Gaussian-fit GaussianSourceDetectionService below. Swap the
+// import/call back to SourceDetectionService.Instance.detectVisibleSources
+// to re-enable the ML ensemble detector.
+import {GaussianSourceDetectionService, type SourceDetection, TileService} from "services";
 import {AppStore} from "stores";
 import {type FrameStore} from "stores/Frame";
 
@@ -18,8 +23,6 @@ interface SourceDetectionOverlayComponentProps {
 }
 
 const DETECTION_DEBOUNCE_MS = 350;
-const TRACKING_MATCH_RADIUS_PX = 3;
-const MAX_TRACKED_SOURCES = 2000;
 // Source detection should not run as soon as a file is opened. Instead the
 // zoom level at the time the frame is mounted is recorded as the baseline,
 // and detection is only triggered once the user has zoomed in beyond this
@@ -41,12 +44,30 @@ const CLASS_COLORS: Record<string, string> = {
     planet: "#fbbf24"
 };
 const DEFAULT_DETECTION_COLOR = "#00e5ff";
+// The Gaussian-fit detector reports one class ("gaussian"), so its circled
+// regions are colored by confidence band instead of by class: blue below
+// 90%, green from 90-95%, and white from 95% up. Connected sources that do
+// not produce a credible Gaussian ellipse use a separate orange dashed box.
+const GAUSSIAN_CLASS_NAME = "gaussian";
+const NON_GAUSSIAN_CLASS_NAME = "non-gaussian";
+const NON_GAUSSIAN_COLOR = "#ff6b35";
+const GAUSSIAN_CONFIDENCE_BANDS: Array<{minConfidence: number; color: string}> = [
+    {minConfidence: 0.95, color: "#ffffff"},
+    {minConfidence: 0.9, color: "#22c55e"},
+    {minConfidence: 0, color: "#3b82f6"}
+];
+
+function getGaussianConfidenceColor(confidence: number): string {
+    const band = GAUSSIAN_CONFIDENCE_BANDS.find(candidate => confidence >= candidate.minConfidence);
+    return band?.color ?? DEFAULT_DETECTION_COLOR;
+}
 
 @observer
 export class SourceDetectionOverlayComponent extends React.Component<SourceDetectionOverlayComponentProps> {
     @observable.ref private detections: SourceDetection[] = [];
     @observable private isDetecting = false;
 
+    private readonly frame: FrameStore;
     private canvas: HTMLCanvasElement | null = null;
     private debounceHandle: ReturnType<typeof setTimeout> | undefined;
     private watchdogHandle: ReturnType<typeof setInterval> | undefined;
@@ -54,11 +75,6 @@ export class SourceDetectionOverlayComponent extends React.Component<SourceDetec
     private rawTileRetryCount = 0;
     private shouldRerun = false;
     private lastCompletedCacheKey: string | undefined;
-    // Image-coordinate detections confirmed at any previous viewport for the
-    // current frame/channel/stokes. They let a source survive a later zoom at
-    // which scale- or morphology-sensitive ONNX confidence temporarily drops.
-    private trackedDetections: SourceDetection[] = [];
-    private trackingContext: string | undefined;
     private frameDisposer: IReactionDisposer | undefined;
     private tileSubscription: Subscription | undefined;
     // Zoom level recorded when the file was opened; detection stays disabled
@@ -67,18 +83,23 @@ export class SourceDetectionOverlayComponent extends React.Component<SourceDetec
 
     constructor(props: SourceDetectionOverlayComponentProps) {
         super(props);
+        this.frame = props.frame;
         makeObservable(this);
     }
 
     componentDidMount() {
+        // This overlay is mounted for one frame. Capture it outside MobX's
+        // tracked callbacks: mobx-react intentionally rejects reading React
+        // props from inside a reaction (and tile delivery can itself happen
+        // while another observable action is being tracked).
+        const frame = this.frame;
         // Record the zoom level at file-open time as the baseline. Detection
         // is not run immediately; it only becomes active once the user zooms
         // in beyond ZOOM_TRIGGER_MULTIPLIER times this baseline (see scheduleDetection).
-        this.baselineZoom = this.getEffectiveZoom(this.props.frame);
+        this.baselineZoom = this.getEffectiveZoom(frame);
         AppStore.Instance.logStore.addInfo("Automatic source detection armed.", ["source-detection"]);
         this.frameDisposer = reaction(
             () => {
-                const frame = this.props.frame;
                 const view = frame.requiredFrameView;
                 // Keep the scheduling callback outside the tracked expression.
                 // Otherwise its isDetecting read becomes an autorun dependency and
@@ -90,12 +111,12 @@ export class SourceDetectionOverlayComponent extends React.Component<SourceDetec
         );
 
         this.tileSubscription = TileService.Instance.tileStream.subscribe(message => {
-            if (message.fileId === this.props.frame.id && message.channel === this.props.frame.channel && message.stokes === this.props.frame.stokes) {
+            if (message.fileId === frame.id && message.channel === frame.channel && message.stokes === frame.stokes) {
                 this.scheduleDetection();
             }
         });
         this.watchdogHandle = setInterval(() => {
-            const cacheKey = SourceDetectionService.Instance.getCacheKey(this.props.frame);
+            const cacheKey = GaussianSourceDetectionService.Instance.getCacheKey(frame);
             if (cacheKey !== this.lastCompletedCacheKey) {
                 this.scheduleDetection();
             }
@@ -148,7 +169,7 @@ export class SourceDetectionOverlayComponent extends React.Component<SourceDetec
     };
 
     private async runDetection(generation: number) {
-        const frame = this.props.frame;
+        const frame = this.frame;
         const effectiveZoom = this.getEffectiveZoom(frame);
         if (generation !== this.requestGeneration) {
             return;
@@ -167,7 +188,7 @@ export class SourceDetectionOverlayComponent extends React.Component<SourceDetec
             AppStore.Instance.logStore.addInfo("Source-detecting...", ["source-detection"]);
         }
         try {
-            const result = await SourceDetectionService.Instance.detectVisibleSources(frame);
+            const result = await GaussianSourceDetectionService.Instance.detectVisibleSources(frame);
             if (generation !== this.requestGeneration) {
                 console.info("[SourceDetection] Discarded result for a stale viewport");
                 return;
@@ -182,14 +203,14 @@ export class SourceDetectionOverlayComponent extends React.Component<SourceDetec
                 }
                 return;
             }
-            if (result.cacheKey !== SourceDetectionService.Instance.getCacheKey(frame)) {
+            if (result.cacheKey !== GaussianSourceDetectionService.Instance.getCacheKey(frame)) {
                 console.info("[SourceDetection] Discarded result because the viewport changed");
                 return;
             }
-            this.detections = this.mergeTrackedDetections(frame, result.detections);
+            this.detections = result.detections;
             this.lastCompletedCacheKey = result.cacheKey;
-            console.info(`[SourceDetection] Selected ${this.detections.length} source(s), including tracked positions`);
-            AppStore.Instance.logStore.addInfo(`Source detection selected ${this.detections.length} source(s), including tracked positions.`, ["source-detection"]);
+            console.info(`[SourceDetection] Selected ${this.detections.length} source(s)`);
+            AppStore.Instance.logStore.addInfo(`Source detection selected ${this.detections.length} source(s).`, ["source-detection"]);
         } catch (error) {
             if (generation === this.requestGeneration) {
                 console.error("[SourceDetection] Inference failed", error);
@@ -218,44 +239,12 @@ export class SourceDetectionOverlayComponent extends React.Component<SourceDetec
         return frame.spatialReference?.zoomLevel ?? frame.zoomLevel;
     };
 
-    private mergeTrackedDetections(frame: FrameStore, currentDetections: SourceDetection[]): SourceDetection[] {
-        const context = `${frame.id}:${frame.channel}:${frame.stokes}`;
-        if (this.trackingContext !== context) {
-            this.trackingContext = context;
-            this.trackedDetections = [];
-        }
-
-        // A new detection replaces every historical detection at the same
-        // image position, even if the model changed its class after zooming.
-        // Historical positions with no current match remain available.
-        const unmatchedHistorical = this.trackedDetections.filter(previous => {
-            return !currentDetections.some(current => {
-                const deltaX = current.ellipsePx[0] - previous.ellipsePx[0];
-                const deltaY = current.ellipsePx[1] - previous.ellipsePx[1];
-                return deltaX * deltaX + deltaY * deltaY <= TRACKING_MATCH_RADIUS_PX * TRACKING_MATCH_RADIUS_PX;
-            });
-        });
-        this.trackedDetections = [...unmatchedHistorical, ...currentDetections];
-        if (this.trackedDetections.length > MAX_TRACKED_SOURCES) {
-            this.trackedDetections = this.trackedDetections.slice(this.trackedDetections.length - MAX_TRACKED_SOURCES);
-        }
-
-        const view = frame.requiredFrameView;
-        const visible = this.trackedDetections.filter(detection => {
-            const [centerX, centerY] = detection.ellipsePx;
-            return centerX >= view.xMin && centerX <= view.xMax && centerY >= view.yMin && centerY <= view.yMax;
-        });
-        const retainedCount = visible.length - currentDetections.length;
-        console.info(`[SourceDetection] Tracking current=${currentDetections.length}, retained=${Math.max(0, retainedCount)}, visible=${visible.length}, stored=${this.trackedDetections.length}`);
-        return visible;
-    }
-
     /** Whether the current zoom has crossed ZOOM_TRIGGER_MULTIPLIER times the zoom recorded when the file was opened. */
     private isZoomedInPastTrigger = () => {
         if (this.baselineZoom === undefined || !Number.isFinite(this.baselineZoom) || this.baselineZoom <= 0) {
             return true;
         }
-        const currentZoom = this.getEffectiveZoom(this.props.frame);
+        const currentZoom = this.getEffectiveZoom(this.frame);
         return currentZoom > this.baselineZoom * ZOOM_TRIGGER_MULTIPLIER;
     };
 
@@ -300,20 +289,31 @@ export class SourceDetectionOverlayComponent extends React.Component<SourceDetec
                 continue;
             }
 
-            const color = CLASS_COLORS[detection.className] ?? DEFAULT_DETECTION_COLOR;
+            const isGaussianDetection = detection.className === GAUSSIAN_CLASS_NAME;
+            const isNonGaussianDetection = detection.className === NON_GAUSSIAN_CLASS_NAME;
+            const color = isGaussianDetection ? getGaussianConfidenceColor(detection.confidence) : isNonGaussianDetection ? NON_GAUSSIAN_COLOR : (CLASS_COLORS[detection.className] ?? DEFAULT_DETECTION_COLOR);
             context.strokeStyle = color;
             context.fillStyle = color;
             context.save();
-            context.translate(centerX, centerY);
-            context.rotate((-angleDegrees * Math.PI) / 180);
-            context.beginPath();
-            context.ellipse(0, 0, Math.max(radiusX, 2), Math.max(radiusY, 2), 0, 0, Math.PI * 2);
-            context.stroke();
+            if (isNonGaussianDetection) {
+                const [bboxX, bboxY, bboxWidth, bboxHeight] = detection.bboxPx;
+                context.setLineDash([5, 3]);
+                context.strokeRect((bboxX - view.xMin) * scaleX, (view.yMax - bboxY - bboxHeight) * scaleY, bboxWidth * scaleX, bboxHeight * scaleY);
+            } else {
+                context.translate(centerX, centerY);
+                context.rotate((-angleDegrees * Math.PI) / 180);
+                context.beginPath();
+                context.ellipse(0, 0, Math.max(radiusX, 2), Math.max(radiusY, 2), 0, 0, Math.PI * 2);
+                context.stroke();
+            }
             context.restore();
-            const labelX = centerX + Math.max(radiusX, 4) + 2;
-            const labelY = centerY - 7;
-            context.fillText(detection.className, labelX, labelY);
-            context.fillText(`conf ${detection.confidence.toFixed(3)}`, labelX, labelY + 13);
+            // The Gaussian-fit detector circles regions without a class/confidence label.
+            if (!isGaussianDetection && !isNonGaussianDetection) {
+                const labelX = centerX + Math.max(radiusX, 4) + 2;
+                const labelY = centerY - 7;
+                context.fillText(detection.className, labelX, labelY);
+                context.fillText(`conf ${detection.confidence.toFixed(3)}`, labelX, labelY + 13);
+            }
         }
 
         if (this.isDetecting) {

@@ -3,6 +3,7 @@ export * from "./BackendService";
 export * from "./CatalogApiService";
 export * from "./CatalogWebGLService";
 export * from "./ContourWebGLService";
+export * from "./GaussianSourceDetectionService";
 export * from "./ScriptingService";
 export * from "./SourceDetectionService";
 export * from "./SplatalogueService";
